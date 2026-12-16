@@ -153,7 +153,7 @@ jobs:
             echo "::error title=Gradle::$(echo "$line" | tr -d '\r' | cut -c1-900)"
           done
           for f in gradle-debug.log gradle-build.log; do
-            grep -E '^e: |What went wrong|Execution failed|FAILED|Caused by|Could not|Unresolved reference|Type mismatch|No value passed' "$f" 2>/dev/null | head -40 | while IFS= read -r line; do
+            grep -E '^e: |What went wrong|Execution failed|FAILED|Caused by|Could not|Unresolved reference|Type mismatch|No value passed|error(\[E[0-9]+\])?:|panicked|could not compile|failed to (run|build|compile)' "$f" 2>/dev/null | tail -40 | while IFS= read -r line; do
               echo "::error title=Gradle ($f)::$(echo "$line" | tr -d '\r' | cut -c1-900)"
             done
           done
