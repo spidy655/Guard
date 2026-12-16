@@ -103,7 +103,25 @@ jobs:
           # IncrementalSplitterRunnable after compile/lint already passed.
           # Serialize packaging so split APK writers cannot race, and retain
           # the stacktrace if the packaging task itself fails again.
-          ./gradlew --no-parallel --max-workers=1 --stacktrace testReleaseUnitTest assembleRelease -PaetheryKeystore=release.keystore
+          ./gradlew --no-parallel --max-workers=1 --stacktrace testReleaseUnitTest assembleRelease -PaetheryKeystore=release.keystore 2>&1 | tee gradle-build.log
+
+      # Surfaces the first Gradle failure lines as check annotations, so the
+      # cause is readable even when the raw job log is not.
+      - name: Summarise Gradle failure
+        if: failure()
+        run: |
+          grep -E '^e: |What went wrong|Execution failed|FAILED|Caused by|Could not|Unresolved reference|Type mismatch|No value passed' gradle-build.log 2>/dev/null | head -40 | while IFS= read -r line; do
+            echo "::error title=Gradle::$(echo "$line" | tr -d '\r' | cut -c1-900)"
+          done
+          tail -60 gradle-build.log 2>/dev/null | cut -c1-400 || true
+
+      - name: Upload Gradle log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gradle-build-log
+          path: gradle-build.log
+          if-no-files-found: ignore
 
       - name: Verify APK signatures
         run: |
