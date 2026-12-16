@@ -12,6 +12,10 @@ val targetAbis = (project.findProperty("targetAbi") as String?)
     ?.filter(String::isNotEmpty)
     ?: listOf("arm64-v8a", "armeabi-v7a", "x86_64")
 val releaseKeystore = project.findProperty("aetheryKeystore") as String?
+// Set by CI on arena/** branches only. That build gets its own applicationId, so it
+// installs beside the official app. Without this flag the official ID and the
+// official signing path are unchanged.
+val lanternVariant = project.findProperty("lanternVariant") == "true"
 
 kotlin {
     compilerOptions {
@@ -29,7 +33,7 @@ android {
         // Experimental Lantern build. Its own applicationId lets it install beside
         // the official com.msnguard.vpn app. The namespace (Kotlin package) stays
         // com.msnguard.vpn: changing it would only churn sources.
-        applicationId = "com.msnguard.vpn.lantern"
+        applicationId = if (lanternVariant) "com.msnguard.vpn.lantern" else "com.msnguard.vpn"
         minSdk = 26
         targetSdk = 36
         versionCode = 450
@@ -142,6 +146,16 @@ android {
             isShrinkResources = false
             isDebuggable = false
         }
+    } else {
+        // No release keystore (CI on arena/** without the signing secrets). The
+        // APK is signed with the default debug key so it can still be installed for
+        // testing. It is NOT signed with the release key. CI reports this.
+        buildTypes.named("release") {
+            signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = false
+            isShrinkResources = false
+            isDebuggable = false
+        }
     }
 }
 
@@ -218,7 +232,14 @@ val buildLanternSidecar = tasks.register<Exec>("buildLanternSidecar") {
     environment("ANDROID_NDK_ROOT", "${android.sdkDirectory.absolutePath}/ndk/26.3.11579264")
     // The CI workflow runs the same script as an explicit, logged step and sets
     // this flag so the Gradle copy does not rebuild the whole Radiance graph.
-    onlyIf { System.getenv("LANTERN_SIDECAR_PREBUILT") != "1" }
+    // Only the Lantern variant needs the sidecar. The official build has no
+    // lanternbridge input, so it must not run this task.
+    onlyIf {
+        lanternVariant &&
+            System.getenv("LANTERN_SIDECAR_PREBUILT") != "1" &&
+            rootProject.file("core/lanternbridge/build-android.sh").exists()
+    }
+    // CI sets LANTERN_ABIS to build only the ABI it packages. Empty = all three.
     inputs.dir(rootProject.file("core/lanternbridge"))
     inputs.file(buildScript)
     outputs.files(

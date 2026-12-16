@@ -12,10 +12,29 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      # The hosted runner's ~14 GB disk ran out while compiling the Rust core
-      # ("No space left on device"). These preinstalled toolchains are not used
-      # by this build. The Android SDK, NDK, and Go are installed by later steps
-      # and are left alone.
+      # Decides the build variant from the branch. arena/** builds the Lantern
+      # test variant (own applicationId, arm64 only). Other branches build the
+      # official app for all ABIs, as before.
+      - name: Resolve build mode
+        env:
+          KEYSTORE_B64: ${{ secrets.AETHERY_KEYSTORE_BASE64 }}
+          RELAY_HMAC: ${{ secrets.MSN_IDENTITY_RELAY_HMAC }}
+        run: |
+          set -e
+          if [[ "$GITHUB_REF_NAME" == arena/* ]]; then
+            echo "LANTERN_VARIANT=true" >> "$GITHUB_ENV"
+            echo "TARGET_ABI=arm64-v8a" >> "$GITHUB_ENV"
+            echo "LANTERN_ABIS=arm64-v8a" >> "$GITHUB_ENV"
+            echo "EXPECTED_PACKAGE=com.msnguard.vpn.lantern" >> "$GITHUB_ENV"
+          else
+            echo "EXPECTED_PACKAGE=com.msnguard.vpn" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$KEYSTORE_B64" ]; then echo "RELEASE_SIGNED=true" >> "$GITHUB_ENV"; else echo "RELEASE_SIGNED=false" >> "$GITHUB_ENV"; fi
+          if [ -n "$RELAY_HMAC" ]; then echo "RELAY_HMAC_SET=true" >> "$GITHUB_ENV"; else echo "RELAY_HMAC_SET=false" >> "$GITHUB_ENV"; fi
+          echo "Branch $GITHUB_REF_NAME: variant=${LANTERN_VARIANT:-official}, release-signed=$([ -n "$KEYSTORE_B64" ] && echo yes || echo no), relay-hmac=$([ -n "$RELAY_HMAC" ] && echo yes || echo no)"
+
+      # The hosted runner's ~14 GB disk ran out while compiling the Rust core.
+      # These preinstalled toolchains are not used by this build.
       - name: Free runner disk space
         run: |
           echo "before:"; df -h / | tail -1
@@ -29,10 +48,8 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      # aether/Compose/KGP request a JDK 21 toolchain. foojay (the resolver
-      # Gradle downloads JDKs from) no longer lists Temurin or JetBrains for 21
-      # — its redirect answers 400 — so it cannot fetch one. Install 21 here
-      # and let Gradle's auto-detect find it instead of downloading.
+      # aether/Compose/KGP request a JDK 21 toolchain. foojay can no longer serve
+      # it, so install 21 here and let Gradle auto-detect it.
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -46,6 +63,7 @@ jobs:
           accept-android-sdk-licenses: "true"
 
       - name: Set up Go (Lantern sidecar)
+        if: env.LANTERN_VARIANT == 'true'
         uses: actions/setup-go@v5
         with:
           go-version-file: core/lanternbridge/go.mod
@@ -60,6 +78,7 @@ jobs:
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
 
       - name: Setup signing keystore
+        if: env.RELEASE_SIGNED == 'true'
         env:
           AETHERY_KEYSTORE_BASE64: ${{ secrets.AETHERY_KEYSTORE_BASE64 }}
           AETHERY_KEYSTORE_PASSWORD: ${{ secrets.AETHERY_KEYSTORE_PASSWORD }}
@@ -67,11 +86,11 @@ jobs:
           AETHERY_KEY_PASSWORD: ${{ secrets.AETHERY_KEY_PASSWORD }}
         run: |
           echo "$AETHERY_KEYSTORE_BASE64" | base64 -d > release.keystore
-          cat > keystore.env <<EOF
+          cat > keystore.env <<EOT
           storePassword=$AETHERY_KEYSTORE_PASSWORD
           keyAlias=$AETHERY_KEY_ALIAS
           keyPassword=$AETHERY_KEY_PASSWORD
-          EOF
+          EOT
 
       - name: Build hev-socks5-tunnel (ndk-build)
         run: |
@@ -79,25 +98,23 @@ jobs:
           NDK=$ANDROID_HOME/ndk/26.3.11579264
           if [ -d app/src/main/cpp/hev ]; then
             $NDK/ndk-build -C app/src/main/cpp/hev NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk -j$(nproc)
-            echo "hev libs:"; ls -lh app/src/main/cpp/hev/libs/*/* 2>/dev/null || true
             for abi in arm64-v8a armeabi-v7a x86_64; do src="app/src/main/cpp/hev/libs/$abi/libhev-socks5-tunnel.so"; dst="app/src/main/jniLibs/$abi/libhev-socks5-tunnel.so"; if [ -f "$src" ]; then mkdir -p "app/src/main/jniLibs/$abi"; cp "$src" "$dst"; echo "vendored hev $abi $(stat -c%s "$dst") bytes"; else echo "WARN: hev $abi not built"; fi; done
           else
             echo "hev source not present - skipping (legacy engine only)"
           fi
 
-      # Builds the isolated Lantern/Radiance sidecar for all three ABIs, with the
-      # upstream-proxy patch applied to the pinned Radiance source, and runs the
-      # Go tests for the bridge, the sidecar, and the Radiance upstream hook.
-      # A test failure stops the workflow here. Gradle then skips its own copy.
+      # Lantern variant only: builds the Radiance sidecar for the ABI in
+      # LANTERN_ABIS, with the upstream-proxy patch, and runs its Go tests.
       - name: Build Lantern sidecar and run its Go tests
+        if: env.LANTERN_VARIANT == 'true'
         run: |
           set -e
           bash core/lanternbridge/build-android.sh
-          for abi in arm64-v8a armeabi-v7a x86_64; do test -s "app/src/main/jniLibs/$abi/liblantern.so"; done
+          for abi in $LANTERN_ABIS; do test -s "app/src/main/jniLibs/$abi/liblantern.so"; done
           echo "LANTERN_SIDECAR_PREBUILT=1" >> "$GITHUB_ENV"
 
-      # Reports only whether each required secret is set. Values are never printed.
-      - name: Check required secrets are configured
+      # Reports only whether each secret is set. Values are never printed.
+      - name: Check secrets
         env:
           AETHERY_KEYSTORE_BASE64: ${{ secrets.AETHERY_KEYSTORE_BASE64 }}
           AETHERY_KEYSTORE_PASSWORD: ${{ secrets.AETHERY_KEYSTORE_PASSWORD }}
@@ -107,109 +124,96 @@ jobs:
         run: |
           for v in AETHERY_KEYSTORE_BASE64 AETHERY_KEYSTORE_PASSWORD AETHERY_KEY_ALIAS AETHERY_KEY_PASSWORD MSN_IDENTITY_RELAY_HMAC; do
             eval "val=\${$v:-}"
-            if [ -n "$val" ]; then echo "secret $v: set"; else echo "::error title=Secret missing::$v is not set in this repository's Actions secrets"; fi
+            if [ -n "$val" ]; then echo "secret $v: set"; else echo "::warning title=Secret not set::$v is not set"; fi
           done
+          if [ "$LANTERN_VARIANT" != "true" ] && { [ "$RELEASE_SIGNED" != "true" ] || [ "$RELAY_HMAC_SET" != "true" ]; }; then
+            echo "::error title=Secret missing::the official build needs the release keystore and MSN_IDENTITY_RELAY_HMAC"
+            exit 1
+          fi
 
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      # Needs no repository secrets. Compiles the app, runs its unit tests, and
-      # builds a debug-signed APK with the default debug key. That APK verifies
-      # compilation, tests, package ID, and ABIs. It is not a release build.
-      - name: Compile, unit-test, and build debug APK (no secrets)
-        run: |
-          ./gradlew --no-parallel --max-workers=1 --stacktrace testDebugUnitTest assembleDebug 2>&1 | tee gradle-debug.log
-          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)
-          for apk in app/build/outputs/apk/debug/*.apk; do
-            pkg=$("$AAPT" dump badging "$apk" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p")
-            echo "$apk -> package=$pkg"
-            test "$pkg" = "com.msnguard.vpn.lantern"
-          done
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            unzip -l app/build/outputs/apk/debug/*"$abi"*.apk | grep -q "lib/$abi/liblantern.so"
-            echo "debug ABI $abi: liblantern.so present"
-          done
-
-      - name: Upload debug APKs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: debug-apks-not-release
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: ignore
-
-      - name: Build Release APKs
+      # Compiles, runs the release unit tests, and assembles the release APK.
+      # With no release keystore, the arena/** build is signed with the debug key
+      # (installable, not the release key). The relay HMAC is needed only for the
+      # identity-relay feature. It is allowed to be missing on the test variant.
+      - name: Build release APKs
         env:
           AETHERY_KEYSTORE_PASSWORD: ${{ secrets.AETHERY_KEYSTORE_PASSWORD }}
           AETHERY_KEY_ALIAS: ${{ secrets.AETHERY_KEY_ALIAS }}
           AETHERY_KEY_PASSWORD: ${{ secrets.AETHERY_KEY_PASSWORD }}
           MSN_IDENTITY_RELAY_HMAC: ${{ secrets.MSN_IDENTITY_RELAY_HMAC }}
-          # foojay can no longer serve JDK 21, so stop Gradle trying to fetch
-          # one and use the JDK installed above. auto-detect is Gradle's default.
           ORG_GRADLE_PROJECT_org.gradle.java.installations.auto-download: 'false'
         run: |
-          test -n "$MSN_IDENTITY_RELAY_HMAC" || { echo 'MSN_IDENTITY_RELAY_HMAC secret is required for relay builds' >&2; exit 1; }
-          # AGP's ABI splitter has been failing nondeterministically inside
-          # IncrementalSplitterRunnable after compile/lint already passed.
-          # Serialize packaging so split APK writers cannot race, and retain
-          # the stacktrace if the packaging task itself fails again.
-          ./gradlew --no-parallel --max-workers=1 --stacktrace testReleaseUnitTest assembleRelease -PaetheryKeystore=release.keystore 2>&1 | tee gradle-build.log
+          set -e
+          if [ "$RELAY_HMAC_SET" != "true" ]; then
+            if [ "$LANTERN_VARIANT" = "true" ]; then
+              echo "::warning title=Relay HMAC missing::identity-relay features will not work in this test build"
+            else
+              echo 'MSN_IDENTITY_RELAY_HMAC secret is required for relay builds' >&2; exit 1
+            fi
+          fi
+          ARGS=(--no-parallel --max-workers=1 --stacktrace testReleaseUnitTest assembleRelease)
+          if [ -n "$TARGET_ABI" ]; then ARGS+=("-PtargetAbi=$TARGET_ABI"); fi
+          if [ "$LANTERN_VARIANT" = "true" ]; then ARGS+=("-PlanternVariant=true"); fi
+          if [ "$RELEASE_SIGNED" = "true" ]; then ARGS+=("-PaetheryKeystore=release.keystore"); fi
+          ./gradlew "${ARGS[@]}" 2>&1 | tee gradle-build.log
 
-      # Surfaces the first Gradle failure lines as check annotations, so the
-      # cause is readable even when the raw job log is not.
+      # Surfaces the first Gradle failure lines as check annotations.
       - name: Summarise Gradle failure
         if: failure()
         run: |
-          grep -E '^e: |What went wrong|Execution failed|FAILED|Caused by|Could not|Unresolved reference|Type mismatch|No value passed' gradle-build.log 2>/dev/null | head -40 | while IFS= read -r line; do
+          grep -E '^e: |What went wrong|Execution failed|FAILED|Caused by|Could not|Unresolved reference|Type mismatch|No value passed|error(\[E[0-9]+\])?:|panicked|could not compile|failed to (run|build|compile)' gradle-build.log 2>/dev/null | tail -40 | while IFS= read -r line; do
             echo "::error title=Gradle::$(echo "$line" | tr -d '\r' | cut -c1-900)"
-          done
-          for f in gradle-debug.log gradle-build.log; do
-            grep -E '^e: |What went wrong|Execution failed|FAILED|Caused by|Could not|Unresolved reference|Type mismatch|No value passed|error(\[E[0-9]+\])?:|panicked|could not compile|failed to (run|build|compile)' "$f" 2>/dev/null | tail -40 | while IFS= read -r line; do
-              echo "::error title=Gradle ($f)::$(echo "$line" | tr -d '\r' | cut -c1-900)"
-            done
-          done
-          tail -60 gradle-debug.log 2>/dev/null | cut -c1-400 || true
+          done || true
 
-      - name: Upload Gradle logs
+      - name: Upload Gradle log
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: gradle-build-log
-          path: |
-            gradle-debug.log
-            gradle-build.log
+          path: gradle-build.log
           if-no-files-found: ignore
 
-      - name: Verify APK signatures
-        run: |
-          SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
-          for apk in app/build/outputs/apk/release/*.apk; do
-            "$SIGNER" verify --verbose --print-certs "$apk" > "$apk.signing.txt"
-            cat "$apk.signing.txt"
-            "$SIGNER" verify --verbose --print-certs --min-sdk-version 23 --max-sdk-version 23 "$apk" > "$apk.v1.txt"
-            grep -q "Verified using v1 scheme.*: true" "$apk.v1.txt"
-            cat "$apk.v1.txt"
-            for scheme in 2 3; do
-              grep -q "Verified using v$scheme scheme.*: true" "$apk.signing.txt"
-            done
-          done
-
-      - name: Verify package name and ABI splits
+      - name: Verify package, ABI, and size
         run: |
           set -e
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)
           count=0
           for apk in app/build/outputs/apk/release/*.apk; do
             pkg=$("$AAPT" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
-            echo "$apk -> package=$pkg"
-            test "$pkg" = "com.msnguard.vpn.lantern"
+            echo "$(basename "$apk"): $(du -h "$apk" | cut -f1) package=$pkg"
+            test "$pkg" = "$EXPECTED_PACKAGE"
             count=$((count+1))
           done
           test "$count" -gt 0
-          for abi in arm64-v8a armeabi-v7a x86_64; do
-            ls app/build/outputs/apk/release/*"$abi"*.apk > /dev/null
-            unzip -l app/build/outputs/apk/release/*"$abi"*.apk | grep -q "lib/$abi/liblantern.so"
-            echo "ABI $abi: liblantern.so present"
+          echo "Native libraries in the arm64 APK (uncompressed size):"
+          for apk in app/build/outputs/apk/release/*arm64-v8a*.apk; do
+            unzip -lv "$apk" | awk '/lib\/arm64-v8a\/.*\.so/ {printf "  %8.1f MB  %s\n", $1/1048576, $8}'
+          done
+          if [ "$LANTERN_VARIANT" = "true" ]; then
+            unzip -l app/build/outputs/apk/release/*arm64-v8a*.apk | grep -q "lib/arm64-v8a/liblantern.so"
+            echo "liblantern.so present in arm64 APK"
+          fi
+
+      # Full signature checks apply to the release-key build only.
+      - name: Verify APK signatures
+        run: |
+          SIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          for apk in app/build/outputs/apk/release/*.apk; do
+            "$SIGNER" verify --verbose --print-certs "$apk" > "$apk.signing.txt"
+            cat "$apk.signing.txt"
+            if [ "$RELEASE_SIGNED" = "true" ]; then
+              "$SIGNER" verify --verbose --print-certs --min-sdk-version 23 --max-sdk-version 23 "$apk" > "$apk.v1.txt"
+              grep -q "Verified using v1 scheme.*: true" "$apk.v1.txt"
+              for scheme in 2 3; do
+                grep -q "Verified using v$scheme scheme.*: true" "$apk.signing.txt"
+              done
+            else
+              echo "NOTE: $(basename "$apk") is signed with the debug key (no release keystore in CI)."
+              grep -q "Verified using v2 scheme.*: true" "$apk.signing.txt"
+            fi
           done
 
       - name: Upload APKs
@@ -217,10 +221,4 @@ jobs:
         with:
           name: apks
           path: app/build/outputs/apk/release/*.apk
-
-      - name: Upload ARM64 APK only
-        uses: actions/upload-artifact@v4
-        with:
-          name: arm64-v8a-apk
-          path: app/build/outputs/apk/release/app-arm64-v8a-release.apk
           if-no-files-found: error

@@ -80,9 +80,14 @@ build_android() {
   ls -lh "$OUT"
 }
 
-build_android arm64-v8a   arm64 ""  aarch64-linux-android26-clang
-build_android armeabi-v7a arm   7   armv7a-linux-androideabi26-clang
-build_android x86_64      amd64 ""  x86_64-linux-android26-clang
+# LANTERN_ABIS (space-separated) limits the ABIs built. Empty builds all three.
+want_abi() {
+  [[ -z "${LANTERN_ABIS:-}" ]] && return 0
+  [[ " $LANTERN_ABIS " == *" $1 "* ]]
+}
+if want_abi arm64-v8a; then build_android arm64-v8a arm64 "" aarch64-linux-android26-clang; fi
+if want_abi armeabi-v7a; then build_android armeabi-v7a arm 7 armv7a-linux-androideabi26-clang; fi
+if want_abi x86_64; then build_android x86_64 amd64 "" x86_64-linux-android26-clang; fi
 
 echo "Lantern sidecar binaries built:"
 ls -lh "$ROOT_DIR"/app/src/main/jniLibs/*/liblantern.so
