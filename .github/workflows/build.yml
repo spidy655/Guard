@@ -188,9 +188,14 @@ jobs:
             count=$((count+1))
           done
           test "$count" -gt 0
-          echo "Native libraries in the arm64 APK (uncompressed size):"
+          # Sizes are also written as annotations, which can be read after the run.
+          for apk in app/build/outputs/apk/release/*.apk; do
+            echo "::notice title=APK size::$(basename "$apk") $(stat -c%s "$apk") bytes"
+          done
           for apk in app/build/outputs/apk/release/*arm64-v8a*.apk; do
-            unzip -lv "$apk" | awk '/lib\/arm64-v8a\/.*\.so/ {printf "  %8.1f MB  %s\n", $1/1048576, $8}'
+            unzip -lv "$apk" | awk '/lib\/arm64-v8a\/.*\.so/ {printf "%d %s\n", $1, $8}' | while read -r bytes name; do
+              echo "::notice title=native lib::$name $bytes bytes (stored uncompressed in the APK)"
+            done
           done
           if [ "$LANTERN_VARIANT" = "true" ]; then
             unzip -l app/build/outputs/apk/release/*arm64-v8a*.apk | grep -q "lib/arm64-v8a/liblantern.so"
@@ -216,9 +221,11 @@ jobs:
             fi
           done
 
+      # On the test variant only the arm64 APK is uploaded. The universal APK
+      # built from the same single ABI is identical content and would double the download.
       - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
           name: apks
-          path: app/build/outputs/apk/release/*.apk
+          path: ${{ env.LANTERN_VARIANT == 'true' && 'app/build/outputs/apk/release/*arm64-v8a*.apk' || 'app/build/outputs/apk/release/*.apk' }}
           if-no-files-found: error
