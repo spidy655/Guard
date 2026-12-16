@@ -12,6 +12,17 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # The hosted runner's ~14 GB disk ran out while compiling the Rust core
+      # ("No space left on device"). These preinstalled toolchains are not used
+      # by this build. The Android SDK, NDK, and Go are installed by later steps
+      # and are left alone.
+      - name: Free runner disk space
+        run: |
+          echo "before:"; df -h / | tail -1
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          echo "after:"; df -h / | tail -1
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
