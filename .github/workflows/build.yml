@@ -85,6 +85,20 @@ jobs:
           for abi in arm64-v8a armeabi-v7a x86_64; do test -s "app/src/main/jniLibs/$abi/liblantern.so"; done
           echo "LANTERN_SIDECAR_PREBUILT=1" >> "$GITHUB_ENV"
 
+      # Reports only whether each required secret is set. Values are never printed.
+      - name: Check required secrets are configured
+        env:
+          AETHERY_KEYSTORE_BASE64: ${{ secrets.AETHERY_KEYSTORE_BASE64 }}
+          AETHERY_KEYSTORE_PASSWORD: ${{ secrets.AETHERY_KEYSTORE_PASSWORD }}
+          AETHERY_KEY_ALIAS: ${{ secrets.AETHERY_KEY_ALIAS }}
+          AETHERY_KEY_PASSWORD: ${{ secrets.AETHERY_KEY_PASSWORD }}
+          MSN_IDENTITY_RELAY_HMAC: ${{ secrets.MSN_IDENTITY_RELAY_HMAC }}
+        run: |
+          for v in AETHERY_KEYSTORE_BASE64 AETHERY_KEYSTORE_PASSWORD AETHERY_KEY_ALIAS AETHERY_KEY_PASSWORD MSN_IDENTITY_RELAY_HMAC; do
+            eval "val=\${$v:-}"
+            if [ -n "$val" ]; then echo "secret $v: set"; else echo "::error title=Secret missing::$v is not set in this repository's Actions secrets"; fi
+          done
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
