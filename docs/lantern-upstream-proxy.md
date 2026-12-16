@@ -1,15 +1,15 @@
 # Lantern upstream proxy
 
-Status (commit 7f8240c, Actions run 49893672175):
+Status (Actions run 49920421134, commit c6a1276):
 
-- Go sidecar, Radiance patch, and Radiance overlay tests: run in
-  `build-android.sh` and passed. Sidecar binaries built for arm64-v8a,
-  armeabi-v7a, and x86_64.
-- Kotlin compile, `testDebugUnitTest`, and `assembleDebug`: passed. Package ID
-  `com.msnguard.vpn.lantern` and `liblantern.so` in every ABI verified in CI.
-- Signed release APK: NOT built. The repository's release signing and relay
-  secrets were reported unset to this run, so the release step stops before
-  Gradle. Release signature verification has not run.
+- Go sidecar, Radiance patch, and overlay tests: passed in `build-android.sh`.
+- Kotlin compile and release unit tests: passed.
+- Test APK `app-arm64-v8a-release.apk`: 87,149,875 bytes (about 83 MiB),
+  package `com.msnguard.vpn.lantern`, `liblantern.so` present. Signature verified.
+- Signing: CI has no release keystore secrets, so this APK is signed with the
+  **debug key**. It is installable for testing and is not the release key.
+- Size detail: `liblantern.so` is 82.7 MB uncompressed, the largest native library.
+  Installed size will be larger than the download, because the libraries are extracted.
 - On a device: not tested. No end-to-end run through a real upstream proxy yet.
 
 ## What it does
