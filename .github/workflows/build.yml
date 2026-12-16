@@ -102,6 +102,31 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
+      # Needs no repository secrets. Compiles the app, runs its unit tests, and
+      # builds a debug-signed APK with the default debug key. That APK verifies
+      # compilation, tests, package ID, and ABIs. It is not a release build.
+      - name: Compile, unit-test, and build debug APK (no secrets)
+        run: |
+          ./gradlew --no-parallel --max-workers=1 --stacktrace testDebugUnitTest assembleDebug 2>&1 | tee gradle-debug.log
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)
+          for apk in app/build/outputs/apk/debug/*.apk; do
+            pkg=$("$AAPT" dump badging "$apk" | sed -n "s/^package: name='\\([^']*\\)'.*/\\1/p")
+            echo "$apk -> package=$pkg"
+            test "$pkg" = "com.msnguard.vpn.lantern"
+          done
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            unzip -l app/build/outputs/apk/debug/*"$abi"*.apk | grep -q "lib/$abi/liblantern.so"
+            echo "debug ABI $abi: liblantern.so present"
+          done
+
+      - name: Upload debug APKs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-apks-not-release
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: ignore
+
       - name: Build Release APKs
         env:
           AETHERY_KEYSTORE_PASSWORD: ${{ secrets.AETHERY_KEYSTORE_PASSWORD }}
@@ -127,14 +152,21 @@ jobs:
           grep -E '^e: |What went wrong|Execution failed|FAILED|Caused by|Could not|Unresolved reference|Type mismatch|No value passed' gradle-build.log 2>/dev/null | head -40 | while IFS= read -r line; do
             echo "::error title=Gradle::$(echo "$line" | tr -d '\r' | cut -c1-900)"
           done
-          tail -60 gradle-build.log 2>/dev/null | cut -c1-400 || true
+          for f in gradle-debug.log gradle-build.log; do
+            grep -E '^e: |What went wrong|Execution failed|FAILED|Caused by|Could not|Unresolved reference|Type mismatch|No value passed' "$f" 2>/dev/null | head -40 | while IFS= read -r line; do
+              echo "::error title=Gradle ($f)::$(echo "$line" | tr -d '\r' | cut -c1-900)"
+            done
+          done
+          tail -60 gradle-debug.log 2>/dev/null | cut -c1-400 || true
 
-      - name: Upload Gradle log
+      - name: Upload Gradle logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: gradle-build-log
-          path: gradle-build.log
+          path: |
+            gradle-debug.log
+            gradle-build.log
           if-no-files-found: ignore
 
       - name: Verify APK signatures
