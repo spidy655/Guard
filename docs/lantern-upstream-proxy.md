@@ -1,8 +1,16 @@
 # Lantern upstream proxy
 
-Status: implemented on `arena/1219bf6c-guard`. Not yet compiled or run on a
-device when this document was written. The first real check is the GitHub
-Actions run (see the workflow in `.github/workflows/build.yml`).
+Status (commit 7f8240c, Actions run 49893672175):
+
+- Go sidecar, Radiance patch, and Radiance overlay tests: run in
+  `build-android.sh` and passed. Sidecar binaries built for arm64-v8a,
+  armeabi-v7a, and x86_64.
+- Kotlin compile, `testDebugUnitTest`, and `assembleDebug`: passed. Package ID
+  `com.msnguard.vpn.lantern` and `liblantern.so` in every ABI verified in CI.
+- Signed release APK: NOT built. The repository's release signing and relay
+  secrets were reported unset to this run, so the release step stops before
+  Gradle. Release signature verification has not run.
+- On a device: not tested. No end-to-end run through a real upstream proxy yet.
 
 ## What it does
 
