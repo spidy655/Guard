@@ -1,0 +1,16 @@
+--- a/vpn/boxoptions.go
++++ b/vpn/boxoptions.go
+@@ -343,6 +343,13 @@
+ 	bOptions.Options.Outbounds = allowedOutbounds(bOptions.Options.Outbounds)
+ 	bOptions.Options.Endpoints = allowedEndpoints(bOptions.Options.Endpoints)
+ 	bOptions.Options.Services = allowedServices(bOptions.Options.Services)
++	// MSN-GUARD: route Lantern server outbounds through the configured upstream
++	// proxy, if any (see upstream_proxy.go). A no-op when none is set.
++	nonSelectable, upstreamErr := applyUpstreamProxy(&bOptions.Options, bOptions.NonSelectableOutbounds)
++	if upstreamErr != nil {
++		return O.Options{}, "", upstreamErr
++	}
++	bOptions.NonSelectableOutbounds = nonSelectable
+ 	if err := hostaccess.CheckOptions(bOptions.Options); err != nil {
+ 		return O.Options{}, "", err
+ 	}

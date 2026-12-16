@@ -3231,6 +3231,100 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         }, 1L, 1L, TimeUnit.SECONDS)
     }
 
+    /**
+     * Public Lantern transport. Radiance runs as a separate loopback proxy, and
+     * this service remains the only Android VpnService. The shared Hev engine
+     * forwards device packets to Radiance's SOCKS listener on 127.0.0.1:1831.
+     * With an upstream proxy set, Radiance dials its Lantern servers through it.
+     * See LanternEngine and LanternUpstreamProxy.
+     */
+    private fun startLanternTunnel() {
+        // Latch a fresh attempt before queueing work. A stop or a newer attempt
+        // invalidates this token, so an old worker cannot tear down a new session.
+        val attempt = LanternEngine.armForStart()
+        worker.execute {
+            try {
+                if (!LanternEngine.isCurrent(attempt)) return@execute
+                val address = Tun2SocksManager.selectPrivateAddress()
+                val mtu = Tun2SocksManager.VPN_INTERFACE_MTU
+                currentTunMtu = mtu
+                TunEngineManager.syncPrivateAddress(address)
+                ConnectionLog.record("Lantern: creating the app-owned Android TUN")
+                tun = Builder()
+                    .setSession("MSN-GUARD — Lantern")
+                    .setMtu(mtu)
+                    .addAddress(address.ipAddress, address.prefixLength)
+                    .addRoute("0.0.0.0", 0)
+                    .addRoute(address.subnet, address.prefixLength)
+                    // Hev's synthetic mapdns address resolves names inside the
+                    // tunnel and forwards DNS through Radiance's SOCKS UDP path.
+                    .addDnsServer(java.net.InetAddress.getByName(HevEngine.MAP_DNS_ADDRESS))
+                    .applyLanAccess(tun = address)
+                    .applyIranBypass()
+                    .applySplitTunneling()
+                    .establish() ?: error("Android could not establish the Lantern VPN interface")
+                vpnModeActive.set(true)
+
+                if (!LanternEngine.isCurrent(attempt)) return@execute
+                sendStatus(STATUS_CONNECTING, Strings.t("Starting Lantern public servers…"), 15)
+                if (!LanternEngine.connect(this, attempt)) {
+                    if (!LanternEngine.isCurrent(attempt)) return@execute
+                    error(LanternEngine.errorMessage().ifBlank { "Could not connect to public Lantern servers" })
+                }
+                if (!LanternEngine.isCurrent(attempt)) return@execute
+                publishProgress(50)
+                sendStatus(STATUS_CONNECTING, Strings.t("Starting device routing…"), 75)
+                activeSocksPort = LanternEngine.SOCKS_PORT
+                if (!TunEngineManager.start(this, tun!!, LanternEngine.SOCKS_PORT, mtu = mtu)) {
+                    error("Could not start the device-routing engine for Lantern")
+                }
+                if (!LanternEngine.isCurrent(attempt)) return@execute
+                publishProgress(90)
+
+                currentVpnIp = ""
+                sendStatus(STATUS_CONNECTED, Strings.t("Lantern connected"))
+                ConnectionLog.record("Lantern: connected — device TUN → Hev → Radiance SOCKS 127.0.0.1:${LanternEngine.SOCKS_PORT}")
+                repostNotification()
+                startLanternTrafficPolling()
+                startWatchdog()
+            } catch (error: Throwable) {
+                // A stale worker belongs to a stopped or replaced attempt. The
+                // matching stop path owns cleanup, so this worker must not close the
+                // TUN or the sidecar of a newer session.
+                val detail = error.message ?: error::class.java.simpleName
+                if (!LanternEngine.cancelConnect(attempt)) return@execute
+                ConnectionLog.record("Lantern start failed: $detail")
+                runCatching { TunEngineManager.stop(this) }
+                LanternEngine.disconnectAsync(attempt)
+                runCatching { tun?.close() }
+                tun = null
+                vpnModeActive.set(false)
+                if (stopRequested.get() || userInitiatedStop.get()) return@execute
+                failAndStop(detail)
+            }
+        }
+    }
+
+    /**
+     * Feeds Radiance's cumulative connection counters into the traffic pipeline.
+     * A failed counter read is skipped. It is never fed in as zero, because a
+     * zero resets the speed baseline. The generic WARP poller is stopped here so
+     * it cannot alternate zeros with the real counters.
+     */
+    private fun startLanternTrafficPolling() {
+        torTrafficTask?.cancel(false)
+        stopWarpTrafficPolling()
+        torTrafficTask = ladderScheduler.scheduleAtFixedRate({
+            try {
+                if (!LanternEngine.isRunning) return@scheduleAtFixedRate
+                if (!shouldSampleTraffic()) return@scheduleAtFixedRate
+                val counters = LanternEngine.trafficCountersOrNull() ?: return@scheduleAtFixedRate
+                updateTrafficNotification(counters.first, counters.second)
+            } catch (_: Exception) {
+            }
+        }, 1L, 1L, TimeUnit.SECONDS)
+    }
+
     private fun startShardTunnel() {
         worker.execute {
             try {
@@ -3505,6 +3599,8 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 // When a chained front is active its poller already feeds the pipeline.
                 // Guard against stacking two sources in the same second.
                 if (TorSocksFront.isRunning || ShardSocksFront.isRunning) return@scheduleAtFixedRate
+                // Lantern has its own poller; this one would feed it zero counters.
+                if (LanternEngine.isRunning) return@scheduleAtFixedRate
                 // 2.3.18: the screen-off throttle is back, narrower than before.
                 // 2.3.15 removed it because the guards swallowed samples while
                 // `connected` was still being latched — but that is now the only
@@ -3693,8 +3789,14 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         // tun2socks, so demanding it would report a healthy proxy as dead on the
         // first watchdog tick and auto-reconnect would loop forever.
         val needsRouting = psiphonVpnMode || currentProtocol.contains("TOR") ||
-            currentProtocol.contains("SHARD")
+            currentProtocol.contains("SHARD") || currentProtocol.contains("LANTERN")
         if (needsRouting && !TunEngineManager.isRunningAny) return "device routing stopped"
+
+        // Lantern: the Radiance process and its SOCKS listener can die separately.
+        if (currentProtocol.contains("LANTERN")) {
+            if (!LanternEngine.isRunning) return "the Lantern/Radiance tunnel stopped"
+            if (!LanternEngine.isSocksReady()) return "the Lantern SOCKS listener stopped"
+        }
 
         // SHARD: three things can die independently, and they are reported in the
         // order that decides what the caller does about it — the two repairable ones
@@ -4906,6 +5008,19 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         // SHARD before TOR and PSIPHON for the same reason those two come before
         // the core: the Rust core is never started on this path, so it must not
         // fall through to NativeCore.attach().
+        if (currentProtocol.contains("LANTERN")) {
+            if (proxyMode) {
+                connected.set(false)
+                failAndStop(
+                    Strings.t("Lantern runs as a VPN, not a SOCKS proxy — set Tunnel type back to ") +
+                        "VPN"
+                )
+                return
+            }
+            startLanternTunnel()
+            return
+        }
+
         if (currentProtocol.contains("FOXY")) {
             startFoxyTunnel()
             return
@@ -5597,6 +5712,9 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
         // sign-in requests on the raw (filtered) network instead.
         com.msnguard.vpn.foxy.FoxyControlPlaneHttp.socketProtector = null
         TorManager.stop()
+        // Lantern's sidecar is its own process. Stop it on every disconnect path,
+        // after the routing engine above has stopped feeding it.
+        LanternEngine.disconnectAsync()
         stopPsiphonTunnel()
         NativeCore.stop()
         // The aether session is over: no listener to probe any more.
@@ -7199,8 +7317,13 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
             try {
                 when (mode) {
                     SplitTunnelSettings.Mode.INCLUDE -> {
-                        addAllowedApplication(pkg)
-                        addedCount++
+                        // Never route our own UID through the TUN. The Lantern sidecar
+                        // and its upstream-proxy dials share this UID, so including the
+                        // app here would loop them back into the tunnel.
+                        if (pkg != packageName) {
+                            addAllowedApplication(pkg)
+                            addedCount++
+                        }
                     }
                     SplitTunnelSettings.Mode.EXCLUDE -> {
                         if (pkg != packageName) {

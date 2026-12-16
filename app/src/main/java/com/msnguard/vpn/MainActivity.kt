@@ -289,6 +289,7 @@ class MainActivity : Activity() {
 
     /** SHARD's node-list row; its subtitle carries the pool count and staleness. */
     private var shardPoolRow: OrbitSettingsRow? = null
+    private var lanternUpstreamRow: OrbitSettingsRow? = null
 
     /**
      * The settings mirror of the home-screen Smart Split card.
@@ -3610,8 +3611,7 @@ class MainActivity : Activity() {
                     // switch below and the home card have to be repainted after a pick —
                     // otherwise arming stays lit under a freshly pinned obfs4.
                     refreshPsiphonRows()
-        refreshShardRows()
-                refreshShardRows()
+                    refreshShardRows()
                     renderChainCard()
                 }
             }
@@ -3902,6 +3902,26 @@ class MainActivity : Activity() {
 
         // APPEARANCE, like BACKUP below it, is about the app rather than about a
         // tunnel, so it sits out here and not under Tunnel Controls.
+        content.addView(expandableSection(Strings.t("LANTERN"), id = "LANTERN") { body ->
+            lanternUpstreamRow = navRow(
+                Strings.t("Upstream proxy"),
+                LanternUpstreamProxyStore.load(this@MainActivity).summary(),
+            ) {
+                editLanternUpstream()
+            }
+            body.addView(lanternUpstreamRow, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(10) })
+            body.addView(label(
+                Strings.t("Lantern connections can be sent through a SOCKS5 or HTTP proxy you run, for example another VPN's local proxy on 127.0.0.1:1080. Only Lantern's server connections use it. If that proxy is not running, the connect stops with an error and does not go direct. VPN mode only."),
+                14f, MUTED,
+            ), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(8) })
+        })
+
         content.addView(expandableSection(Strings.t("APPEARANCE"), id = "APPEARANCE") { body ->
             // No stored reference: picking a theme calls recreate(), so the row is
             // rebuilt with the new value rather than being repainted in place.
@@ -4697,6 +4717,120 @@ class MainActivity : Activity() {
      * only pasting for later is the kind of surprise this app avoids; the toast
      * points at the mode row instead.
      */
+    /**
+     * Editor for the Lantern upstream proxy. Save validates the fields, stores
+     * them, and enables the upstream. Turn off keeps the values and disables it.
+     * Credentials are never written to the connection log.
+     */
+    private fun editLanternUpstream() {
+        val current = LanternUpstreamProxyStore.load(this)
+        var chosenType = current.type
+        val dialog = Dialog(this).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
+        val typeButton = createSettingsButton(chosenType.label, backgroundOverride = SURFACE_VARIANT) {}
+        val hostField = settingsField(value = current.host, hintText = "127.0.0.1")
+        val portField = settingsField(value = current.port.toString(), hintText = "1080").apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+        }
+        val userField = settingsField(value = current.username, hintText = Strings.t("Username (optional)"))
+        val passField = settingsField(value = current.password, hintText = Strings.t("Password (optional)"), secure = true)
+        typeButton.setOnClickListener {
+            showChoiceSheet(
+                title = Strings.t("Proxy type"),
+                subtitle = Strings.t("Protocol spoken by the proxy"),
+                options = LanternUpstreamProxy.Type.entries.toList(),
+                selected = chosenType,
+                label = { it.label },
+                description = { if (it == LanternUpstreamProxy.Type.SOCKS5) Strings.t("Default for local VPN proxies") else Strings.t("TCP only; UDP-based Lantern transports will not work") },
+            ) { picked ->
+                chosenType = picked
+                typeButton.text = picked.label
+            }
+        }
+
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(24), dp(24), dp(24), dp(24))
+            background = roundedBackground(SURFACE, 28, SURFACE)
+        }
+        sheet.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(createHeaderBackButton { dialog.dismiss() }, LinearLayout.LayoutParams(dp(48), dp(48)))
+            addView(label(Strings.t("Upstream proxy"), 22f, INK, TypefaceStyle.MEDIUM))
+        })
+        fun field(title: String, view: View) {
+            sheet.addView(label(title, 13f, MUTED), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = dp(14) })
+            sheet.addView(view, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
+            ).apply { topMargin = dp(6) })
+        }
+        field(Strings.t("Type"), typeButton)
+        field(Strings.t("Address (IP or host name)"), hostField)
+        field(Strings.t("Port"), portField)
+        field(Strings.t("Username"), userField)
+        field(Strings.t("Password"), passField)
+
+        val buttons = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        if (current.enabled) {
+            buttons.addView(createSettingsButton(Strings.t("Turn off")) {
+                val disabled = LanternUpstreamProxy(
+                    enabled = false,
+                    type = chosenType,
+                    host = hostField.text.toString().trim(),
+                    port = portField.text.toString().trim().toIntOrNull() ?: LanternUpstreamProxy.DEFAULT_PORT,
+                    username = userField.text.toString(),
+                    password = passField.text.toString(),
+                )
+                LanternUpstreamProxyStore.save(this, disabled)
+                ConnectionLog.record("Lantern: upstream proxy turned off")
+                lanternUpstreamRow?.setValue(disabled.summary())
+                dialog.dismiss()
+                toastShort(Strings.t("Off — applies on the next connect"))
+            }, LinearLayout.LayoutParams(0, dp(52), 1f))
+        }
+        buttons.addView(createSettingsButton(
+            Strings.t("Save"),
+            backgroundOverride = primary,
+            textColorOverride = primaryContainer,
+        ) {
+            val candidate = LanternUpstreamProxy(
+                enabled = true,
+                type = chosenType,
+                host = hostField.text.toString().trim(),
+                port = portField.text.toString().trim().toIntOrNull() ?: -1,
+                username = userField.text.toString(),
+                password = passField.text.toString(),
+            )
+            candidate.validationError()?.let { problem ->
+                toastShort(problem)
+                return@createSettingsButton
+            }
+            LanternUpstreamProxyStore.save(this, candidate)
+            // toString() carries no credentials, so this line is safe to log.
+            ConnectionLog.record("Lantern: upstream proxy saved — $candidate")
+            lanternUpstreamRow?.setValue(candidate.summary())
+            dialog.dismiss()
+            toastShort(Strings.t("Saved — applies on the next connect"))
+        }, LinearLayout.LayoutParams(0, dp(52), 1f).apply { leftMargin = dp(10) })
+        sheet.addView(buttons, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(52),
+        ).apply { topMargin = dp(20) })
+
+        dialog.setContentView(ScrollView(this).apply {
+            setPadding(dp(16), 0, dp(16), dp(16))
+            addView(sheet)
+        })
+        dialog.show()
+        dialog.window?.apply {
+            mirrorDialog(dialog)
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setDimAmount(0.62f)
+            setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
+            setGravity(Gravity.BOTTOM)
+        }
+    }
+
     private fun editTorBridges() {
         val dialog = Dialog(this).apply { requestWindowFeature(Window.FEATURE_NO_TITLE) }
         val field = settingsField(
@@ -9902,7 +10036,16 @@ class MainActivity : Activity() {
          * started for SHARD. The service branches on it before touching
          * NativeCore, the same way the Psiphon and Tor names do.
          */
-        SHARD("SHARD", "shard", "Public nodes, auto-selected; no setup", true);
+        SHARD("SHARD", "shard", "Public nodes, auto-selected; no setup", true),
+
+        /**
+         * Public Lantern servers through Radiance, in VPN mode only.
+         *
+         * Like SHARD, the Rust core is never started for it: the service branches
+         * on the name first. The optional upstream proxy that carries its server
+         * connections is set in the LANTERN section of Settings.
+         */
+        LANTERN("Lantern", "lantern", "Public Lantern servers; VPN mode only", true);
 
         val label: String get() = Strings.t(enLabel)
         val description: String get() = Strings.t(enDescription)

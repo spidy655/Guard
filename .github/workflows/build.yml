@@ -2,7 +2,7 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ master, shard-rewrite ]
+    branches: [ master, shard-rewrite, 'arena/**' ]
   workflow_dispatch:
 
 jobs:
@@ -33,6 +33,12 @@ jobs:
         with:
           packages: "ndk;26.3.11579264 cmake;3.22.1"
           accept-android-sdk-licenses: "true"
+
+      - name: Set up Go (Lantern sidecar)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: core/lanternbridge/go.mod
+          cache-dependency-path: core/lanternbridge/go.sum
 
       - name: Install Rust and targets
         run: |
@@ -68,6 +74,17 @@ jobs:
             echo "hev source not present - skipping (legacy engine only)"
           fi
 
+      # Builds the isolated Lantern/Radiance sidecar for all three ABIs, with the
+      # upstream-proxy patch applied to the pinned Radiance source, and runs the
+      # Go tests for the bridge, the sidecar, and the Radiance upstream hook.
+      # A test failure stops the workflow here. Gradle then skips its own copy.
+      - name: Build Lantern sidecar and run its Go tests
+        run: |
+          set -e
+          bash core/lanternbridge/build-android.sh
+          for abi in arm64-v8a armeabi-v7a x86_64; do test -s "app/src/main/jniLibs/$abi/liblantern.so"; done
+          echo "LANTERN_SIDECAR_PREBUILT=1" >> "$GITHUB_ENV"
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
@@ -100,6 +117,24 @@ jobs:
             for scheme in 2 3; do
               grep -q "Verified using v$scheme scheme.*: true" "$apk.signing.txt"
             done
+          done
+
+      - name: Verify package name and ABI splits
+        run: |
+          set -e
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -1)
+          count=0
+          for apk in app/build/outputs/apk/release/*.apk; do
+            pkg=$("$AAPT" dump badging "$apk" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+            echo "$apk -> package=$pkg"
+            test "$pkg" = "com.msnguard.vpn.lantern"
+            count=$((count+1))
+          done
+          test "$count" -gt 0
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            ls app/build/outputs/apk/release/*"$abi"*.apk > /dev/null
+            unzip -l app/build/outputs/apk/release/*"$abi"*.apk | grep -q "lib/$abi/liblantern.so"
+            echo "ABI $abi: liblantern.so present"
           done
 
       - name: Upload APKs

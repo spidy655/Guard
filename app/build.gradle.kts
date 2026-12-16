@@ -26,7 +26,10 @@ android {
     ndkVersion = "26.3.11579264"
 
     defaultConfig {
-        applicationId = "com.msnguard.vpn"
+        // Experimental Lantern build. Its own applicationId lets it install beside
+        // the official com.msnguard.vpn app. The namespace (Kotlin package) stays
+        // com.msnguard.vpn: changing it would only churn sources.
+        applicationId = "com.msnguard.vpn.lantern"
         minSdk = 26
         targetSdk = 36
         versionCode = 450
@@ -196,4 +199,35 @@ targetAbis.forEach { abi ->
         outputs.file(output)
     }
     tasks.named("preBuild").configure { dependsOn(taskName) }
+}
+
+// Lantern/Radiance is a separate Android PIE executable, not a gomobile AAR.
+// This avoids colliding with Psiphon's existing libgojni.so and go.Seq classes.
+// The sidecar binds only a loopback SOCKS listener; MSN-GUARD remains the sole
+// owner of Android VpnService and the device TUN. The optional upstream proxy
+// is applied inside the sidecar. See docs/lantern-upstream-proxy.md.
+val buildLanternSidecar = tasks.register<Exec>("buildLanternSidecar") {
+    group = "build"
+    description = "Builds the isolated Lantern/Radiance Android sidecar binaries"
+    val buildScript = rootProject.file("core/lanternbridge/build-android.sh")
+    commandLine("bash", buildScript.absolutePath)
+    workingDir(rootProject.projectDir)
+    environment("ANDROID_HOME", android.sdkDirectory.absolutePath)
+    environment("ANDROID_SDK_ROOT", android.sdkDirectory.absolutePath)
+    environment("ANDROID_NDK_HOME", "${android.sdkDirectory.absolutePath}/ndk/26.3.11579264")
+    environment("ANDROID_NDK_ROOT", "${android.sdkDirectory.absolutePath}/ndk/26.3.11579264")
+    // The CI workflow runs the same script as an explicit, logged step and sets
+    // this flag so the Gradle copy does not rebuild the whole Radiance graph.
+    onlyIf { System.getenv("LANTERN_SIDECAR_PREBUILT") != "1" }
+    inputs.dir(rootProject.file("core/lanternbridge"))
+    inputs.file(buildScript)
+    outputs.files(
+        file("src/main/jniLibs/arm64-v8a/liblantern.so"),
+        file("src/main/jniLibs/armeabi-v7a/liblantern.so"),
+        file("src/main/jniLibs/x86_64/liblantern.so"),
+    )
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(buildLanternSidecar)
 }
