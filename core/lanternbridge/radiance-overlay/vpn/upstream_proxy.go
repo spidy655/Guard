@@ -13,6 +13,7 @@ package vpn
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -96,12 +97,21 @@ var upstreamSkipTags = []string{ProxylessTag, ProxylessHedgeTag}
 
 // applyUpstreamProxy routes every Lantern server outbound in opts through the
 // configured upstream proxy. It returns the non-selectable tag list with the
-// upstream tag added. With no upstream set it changes nothing.
+// upstream tag added.
 //
-// It fails closed. A server outbound that cannot take a detour, or that already
-// has one, is an error, and the tunnel does not start. The alternative would
-// be a silent direct connection.
+// The outbounds in opts point at objects that Radiance also keeps (the server
+// list and its cache). They are never changed in place. Each server outbound is
+// replaced with a changed copy, so a later build, a retry, or the offline
+// pre-warm still sees the original options. A detour that this function set on
+// an earlier build is removed first, and it is removed even when no upstream is
+// configured, so turning the setting off works.
+//
+// It fails closed. A server outbound that cannot take a detour, or that has a
+// detour set by something other than this function, is an error, and the tunnel
+// does not start. The alternative would be a silent direct connection.
 func applyUpstreamProxy(opts *O.Options, nonSelectable []string) ([]string, error) {
+	opts.Outbounds = slices.Clone(opts.Outbounds)
+	clearOwnDetours(opts.Outbounds)
 	cfg := upstreamProxy.Load()
 	if cfg == nil {
 		return nonSelectable, nil
@@ -121,7 +131,7 @@ func applyUpstreamProxy(opts *O.Options, nonSelectable []string) ([]string, erro
 		if slices.Contains(upstreamSkipTypes, ob.Type) || slices.Contains(upstreamSkipTags, ob.Tag) {
 			continue
 		}
-		wrapper, ok := ob.Options.(O.DialerOptionsWrapper)
+		options, wrapper, ok := copyDialerOptions(ob.Options)
 		if !ok {
 			return nonSelectable, fmt.Errorf("outbound %q (%s) cannot be routed through the upstream proxy", ob.Tag, ob.Type)
 		}
@@ -131,9 +141,47 @@ func applyUpstreamProxy(opts *O.Options, nonSelectable []string) ([]string, erro
 		}
 		dialer.Detour = UpstreamProxyTag
 		wrapper.ReplaceDialerOptions(dialer)
+		ob.Options = options
 	}
 	opts.Outbounds = append(opts.Outbounds, upstream)
 	return append(slices.Clone(nonSelectable), UpstreamProxyTag), nil
+}
+
+// clearOwnDetours removes the detour that applyUpstreamProxy set in an earlier
+// build. Each change goes to a copy, and the slice entry is replaced, so the
+// caller's objects are not touched. Any other detour is left in place.
+func clearOwnDetours(outbounds []O.Outbound) {
+	for i := range outbounds {
+		options, wrapper, ok := copyDialerOptions(outbounds[i].Options)
+		if !ok {
+			continue
+		}
+		dialer := wrapper.TakeDialerOptions()
+		if dialer.Detour != UpstreamProxyTag {
+			continue
+		}
+		dialer.Detour = ""
+		wrapper.ReplaceDialerOptions(dialer)
+		outbounds[i].Options = options
+	}
+}
+
+// copyDialerOptions returns a shallow copy of a pointer-to-struct outbound
+// option, and the copy's dialer wrapper. The copy holds its own DialerOptions
+// value, so changing its detour does not reach the original. Nested pointers
+// (TLS, transport) stay shared, and this code never changes them.
+func copyDialerOptions(options any) (any, O.DialerOptionsWrapper, bool) {
+	ptr := reflect.ValueOf(options)
+	if ptr.Kind() != reflect.Pointer || ptr.IsNil() || ptr.Elem().Kind() != reflect.Struct {
+		return nil, nil, false
+	}
+	cp := reflect.New(ptr.Elem().Type())
+	cp.Elem().Set(ptr.Elem())
+	wrapper, ok := cp.Interface().(O.DialerOptionsWrapper)
+	if !ok {
+		return nil, nil, false
+	}
+	return cp.Interface(), wrapper, true
 }
 
 // upstreamOutbound builds the client outbound for cfg. It has no detour, so

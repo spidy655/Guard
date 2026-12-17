@@ -3275,8 +3275,13 @@ ConnectionLog.record("MTU: $foxyMtu for FOXY")
                 publishProgress(50)
                 sendStatus(STATUS_CONNECTING, Strings.t("Starting device routing…"), 75)
                 activeSocksPort = LanternEngine.SOCKS_PORT
-                if (!TunEngineManager.start(this, tun!!, LanternEngine.SOCKS_PORT, mtu = mtu)) {
-                    error("Could not start the device-routing engine for Lantern")
+                // Lantern always uses Hev. TunEngineManager.start would follow the
+                // user's engine preference, which defaults to the legacy badvpn
+                // tun2socks. That engine forwards UDP to udpgw on 127.0.0.1:7300,
+                // which Radiance cannot serve, and it falls back to legacy on
+                // failure. A direct call fails closed instead.
+                if (!HevEngine.start(tun!!, LanternEngine.SOCKS_PORT, mtu, false)) {
+                    error("Could not start the Hev device-routing engine for Lantern")
                 }
                 if (!LanternEngine.isCurrent(attempt)) return@execute
                 publishProgress(90)

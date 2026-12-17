@@ -169,3 +169,95 @@ func TestSetUpstreamProxyValidates(t *testing.T) {
 		t.Fatal("invalid config must not be stored")
 	}
 }
+
+// The regression behind the "already uses detour" failure: applying the upstream
+// used to write the detour into the caller's option object, which Radiance also
+// keeps. The caller's server must come back unchanged.
+func TestApplyUpstreamProxyDoesNotMutateCallerOptions(t *testing.T) {
+	resetUpstream(t)
+	if err := SetUpstreamProxy(&UpstreamProxy{Type: UpstreamProxySOCKS5, Host: "127.0.0.1", Port: 1080}); err != nil {
+		t.Fatal(err)
+	}
+	srv := lanternServer("srv-a", "203.0.113.10", 443)
+	original := srv.Options.(*O.SOCKSOutboundOptions)
+	opts := O.Options{Outbounds: []O.Outbound{srv}}
+	if _, err := applyUpstreamProxy(&opts, nil); err != nil {
+		t.Fatal(err)
+	}
+	if original.Detour != "" {
+		t.Fatalf("caller's server was changed in place: detour = %q", original.Detour)
+	}
+	if d := detourOf(t, opts.Outbounds[0]); d != UpstreamProxyTag {
+		t.Fatalf("built server detour = %q, want %q", d, UpstreamProxyTag)
+	}
+}
+
+// Retries and reconnects build from the same server objects. Every build must
+// succeed, and none may see a detour left by an earlier one.
+func TestApplyUpstreamProxyRepeatedBuildsSucceed(t *testing.T) {
+	resetUpstream(t)
+	if err := SetUpstreamProxy(&UpstreamProxy{Type: UpstreamProxySOCKS5, Host: "127.0.0.1", Port: 1080}); err != nil {
+		t.Fatal(err)
+	}
+	shared := lanternServer("srv-a", "203.0.113.10", 443)
+	for i := 0; i < 3; i++ {
+		opts := O.Options{Outbounds: []O.Outbound{shared}}
+		if _, err := applyUpstreamProxy(&opts, nil); err != nil {
+			t.Fatalf("build %d: %v", i, err)
+		}
+	}
+	if d := shared.Options.(*O.SOCKSOutboundOptions).Detour; d != "" {
+		t.Fatalf("shared server picked up a detour: %q", d)
+	}
+}
+
+// A detour left in the server cache by an earlier build must not block a
+// connect with the upstream turned off. That build must go direct, as before.
+func TestApplyUpstreamProxyOffClearsLeftoverOwnDetour(t *testing.T) {
+	resetUpstream(t)
+	srv := lanternServer("srv-a", "203.0.113.10", 443)
+	srv.Options.(*O.SOCKSOutboundOptions).Detour = UpstreamProxyTag
+	opts := O.Options{Outbounds: []O.Outbound{srv}}
+	if _, err := applyUpstreamProxy(&opts, nil); err != nil {
+		t.Fatalf("off build failed on a leftover detour: %v", err)
+	}
+	if d := detourOf(t, opts.Outbounds[0]); d != "" {
+		t.Fatalf("leftover detour survived an off build: %q", d)
+	}
+	if len(opts.Outbounds) != 1 {
+		t.Fatalf("upstream outbound added while off")
+	}
+}
+
+// With the upstream on, a leftover detour from an earlier build is replaced by
+// the current one, and the build succeeds.
+func TestApplyUpstreamProxyOnReplacesLeftoverOwnDetour(t *testing.T) {
+	resetUpstream(t)
+	if err := SetUpstreamProxy(&UpstreamProxy{Type: UpstreamProxySOCKS5, Host: "127.0.0.1", Port: 1080}); err != nil {
+		t.Fatal(err)
+	}
+	srv := lanternServer("srv-a", "203.0.113.10", 443)
+	srv.Options.(*O.SOCKSOutboundOptions).Detour = UpstreamProxyTag
+	opts := O.Options{Outbounds: []O.Outbound{srv}}
+	if _, err := applyUpstreamProxy(&opts, nil); err != nil {
+		t.Fatalf("on build failed on a leftover detour: %v", err)
+	}
+	if d := detourOf(t, opts.Outbounds[0]); d != UpstreamProxyTag {
+		t.Fatalf("detour = %q, want %q", d, UpstreamProxyTag)
+	}
+}
+
+// A detour that is not ours still fails closed, even with the upstream off.
+func TestApplyUpstreamProxyForeignDetourFailsClosedWhenOff(t *testing.T) {
+	resetUpstream(t)
+	srv := lanternServer("srv-a", "203.0.113.10", 443)
+	srv.Options.(*O.SOCKSOutboundOptions).Detour = "some-chain"
+	opts := O.Options{Outbounds: []O.Outbound{srv}}
+	if _, err := applyUpstreamProxy(&opts, nil); err != nil {
+		t.Fatalf("off build should not touch foreign detours: %v", err)
+	}
+	if d := detourOf(t, opts.Outbounds[0]); d != "some-chain" {
+		t.Fatalf("foreign detour changed while off: %q", d)
+	}
+}
+
